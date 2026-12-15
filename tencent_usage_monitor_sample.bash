@@ -38,6 +38,8 @@ PERIOD = 60
 LOOKBACK_SECONDS = 600
 MAX_SAMPLE_AGE = 300
 TIMEOUT_SECONDS = 20
+CODEX_TIMER_UNIT = "self-server-codex-report.timer"
+CODEX_SERVICE_UNIT = "self-server-codex-report.service"
 PROJECT_ROOT = Path(os.environ["SELF_SERVER_DEP_ROOT"])
 CREDENTIALS_PATH = PROJECT_ROOT / "config" / "credentials.env"
 GITIGNORE_RULES = ("/config/credentials.env", "/config/credentials.env.*", "/config/credentials.env~", "!/config/credentials.env.example")
@@ -396,11 +398,87 @@ def format_bytes(value):
     return f"{value / 1024**3:.3f} GiB"
 
 
-def report(now, region, instance_id, metric_data, traffic, errors):
+def systemd_unit_state(unit):
+    """Query local user-level systemd properties without changing service state."""
+    # Do not propagate credentials loaded by the monitor into systemctl.
+    env = {key: os.environ[key] for key in (
+        "PATH", "HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS", "LANG", "LC_ALL",
+    ) if key in os.environ}
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "--user", "show", "--no-pager",
+             "--property=LoadState", "--property=ActiveState",
+             "--property=SubState", "--property=UnitFileState", unit],
+            env=env, capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return None
+    props = {}
+    for line in result.stdout.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            props[key] = value
+    if props.get("LoadState") == "not-found":
+        return props
+    if result.returncode != 0 or not props.get("LoadState") or not props.get("ActiveState"):
+        return None
+    return props
+
+
+def format_codex_scheduler(timer, service):
+    if timer is None:
+        scheduling = "状态未知"
+    elif timer.get("LoadState") == "not-found":
+        scheduling = "未安装"
+    elif timer.get("LoadState") != "loaded" or timer.get("ActiveState") == "failed":
+        scheduling = "异常"
+    elif timer.get("ActiveState") == "active":
+        scheduling = "已开启"
+        if timer.get("SubState") == "elapsed":
+            scheduling = "已开启（无待触发时刻）"
+        if timer.get("UnitFileState") in ("disabled", "enabled-runtime"):
+            scheduling += "（未设永久开机自启）"
+    elif timer.get("ActiveState") == "inactive":
+        scheduling = "已关闭"
+    elif timer.get("ActiveState") in ("activating", "deactivating", "reloading"):
+        scheduling = "状态切换中"
+    else:
+        scheduling = "状态未知"
+
+    if service is None:
+        execution = "状态未知"
+    elif service.get("LoadState") == "not-found":
+        execution = "未安装"
+    elif service.get("LoadState") != "loaded":
+        execution = "异常"
+    elif service.get("ActiveState") in ("activating", "active", "reloading"):
+        # Type=oneshot is normally activating throughout a report run.
+        execution = "执行中"
+    elif service.get("ActiveState") == "deactivating":
+        execution = "停止中"
+    elif service.get("ActiveState") == "inactive":
+        execution = "空闲"
+    elif service.get("ActiveState") == "failed":
+        execution = "执行失败"
+    else:
+        execution = "状态未知"
+    return f"{scheduling} | 当前报告任务：{execution}"
+
+
+def query_codex_scheduler():
+    return format_codex_scheduler(
+        systemd_unit_state(CODEX_TIMER_UNIT),
+        systemd_unit_state(CODEX_SERVICE_UNIT),
+    )
+
+
+def report(now, region, instance_id, metric_data, traffic, errors, codex_status):
     lines = [
         f"获取时间：{local_time(now)} (UTC+8)",
         f"地域：{region}",
         f"实例：{instance_id}",
+        f"Codex 调度：{codex_status}",
         "",
         "### 当前使用率",
     ]
@@ -470,7 +548,17 @@ def self_test():
         {"InstanceId": "lhins-test", "TrafficPackageSet": [pkg, expired]}
     ]}, "lhins-test", now)
     assert result["used"] == 3000 and result["count"] == 1
-    log("OK", "TC3 签名、饼图格式、采样新鲜度、流量包解析离线测试通过")
+    timer = {"LoadState": "loaded", "ActiveState": "active",
+             "SubState": "waiting", "UnitFileState": "enabled"}
+    assert format_codex_scheduler(timer, {"LoadState": "loaded", "ActiveState": "inactive"}) == "已开启 | 当前报告任务：空闲"
+    assert format_codex_scheduler(timer, {"LoadState": "loaded", "ActiveState": "activating"}) == "已开启 | 当前报告任务：执行中"
+    assert format_codex_scheduler({"LoadState": "loaded", "ActiveState": "inactive"}, {"LoadState": "loaded", "ActiveState": "failed"}) == "已关闭 | 当前报告任务：执行失败"
+    assert format_codex_scheduler({"LoadState": "not-found"}, {"LoadState": "not-found"}) == "未安装 | 当前报告任务：未安装"
+    assert format_codex_scheduler(None, None) == "状态未知 | 当前报告任务：状态未知"
+    detail = report(now, "ap-seoul", "lhins-test", {}, None, [],
+                    format_codex_scheduler(timer, {"LoadState": "loaded", "ActiveState": "inactive"}))
+    assert "Codex 调度：已开启 | 当前报告任务：空闲" in detail
+    log("OK", "TC3 签名、饼图格式、采样新鲜度、流量包解析、Codex 调度状态离线测试通过")
 
 
 def main():
@@ -529,7 +617,9 @@ def main():
         log("WARN", msg)
 
     if args.dry_run:
-        print("\n" + report(now, region, instance_id, metric_data, traffic, errors))
+        codex_status = query_codex_scheduler()
+        log("INFO", f"Codex 调度：{codex_status}")
+        print("\n" + report(now, region, instance_id, metric_data, traffic, errors, codex_status))
         for title, content in charts:
             print(f"[DRY-RUN] {title}: {content}")
         return int(bool(errors))
@@ -544,9 +634,11 @@ def main():
             errors.append(msg)
             log("ERROR", msg)
 
+    codex_status = query_codex_scheduler()
+    log("INFO", f"Codex 调度：{codex_status}")
     try:
         push(push_key, "腾讯云资源详情", "markdata",
-             report(now, region, instance_id, metric_data, traffic, errors))
+             report(now, region, instance_id, metric_data, traffic, errors, codex_status))
         log("OK", "已发送：腾讯云资源详情")
     except MonitorError as exc:
         errors.append(str(exc))

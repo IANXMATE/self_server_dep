@@ -1,0 +1,43 @@
+# Personal server scheduler — non-secret configuration, safe to version in Git.
+# All schedule times use Beijing time (UTC+8), independent of server timezone.
+timezone = "Asia/Shanghai"
+
+[codex_report]
+enabled = true
+hours = [9, 15, 21]
+model = "gpt-6.1-terra"   # Lower-cost alternative if available: "gpt-6-luna"
+reasoning_effort = "low"  # none / low / medium / high (model dependent)
+timeout_seconds = 600    # per task
+max_report_chars = 1800  # per notification
+
+[resource_monitor]
+enabled = true
+interval_minutes = 30
+
+# ====================== QUERY TASK LIST ======================
+# Append a new [[codex_report.tasks]] block to add a task.
+# Tasks share the schedule/model above, execute in order, and send separate notifications.
+# Set enabled = false to pause a single task. Each active task consumes its own Codex call.
+
+[[codex_report.tasks]]
+enabled = true
+title = "卓威 EC-EW 发布动态"
+prompt = """
+查询卓威 ZOWIE EC-EW 系列的最新消息，重点关注：
+1. 中国大陆和海外的官方发布、预售、上市时间与价格。
+2. 卓威官方账号、官方网站、可靠论坛的最新进展。
+3. 区分官方确认、可靠消息与未经证实的传闻。
+4. 给出消息发布日期和可以点击的来源链接。
+如果没有发现实质性新进展，直接说明，不要编造。
+"""
+
+[[codex_report.tasks]]
+enabled = true
+title = "OpenAI 与 Codex 动态"
+prompt = """
+查看最近的 OpenAI 官方公告、ChatGPT 和 Codex 更新日志。
+重点关注新的模型、模型额度和 CLI 功能，以及与个人自动化部署有关的变更。
+仅报告有明确来源的实质性变化，给出发布时间和来源链接；无新进展则说明。
+"""
+
+# ======== APPEND BELOW: copy a task block, give it a unique title ========
