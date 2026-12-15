@@ -209,7 +209,7 @@ def report_command(binary, settings, output):
     return [
         binary, "exec", "--ignore-user-config", "--ephemeral", "--json",
         "--skip-git-repo-check", "--sandbox", "read-only",
-        "--ask-for-approval", "never", "--model", settings["model"],
+        "-c", 'approval_policy="never"', "--model", settings["model"],
         "-c", 'model_provider="openai"',
         "-c", f'model_reasoning_effort="{settings["reasoning_effort"]}"',
         "-c", 'web_search="live"',

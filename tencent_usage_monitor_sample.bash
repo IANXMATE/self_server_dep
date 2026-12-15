@@ -28,6 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from xml.sax.saxutils import escape
 
 UTC = dt.timezone.utc
 LOCAL = dt.timezone(dt.timedelta(hours=8))
@@ -40,6 +41,7 @@ MAX_SAMPLE_AGE = 300
 TIMEOUT_SECONDS = 20
 CODEX_TIMER_UNIT = "self-server-codex-report.timer"
 CODEX_SERVICE_UNIT = "self-server-codex-report.service"
+CODEX_STATUS_TITLE = "Codex 调度状态"
 PROJECT_ROOT = Path(os.environ["SELF_SERVER_DEP_ROOT"])
 CREDENTIALS_PATH = PROJECT_ROOT / "config" / "credentials.env"
 GITIGNORE_RULES = ("/config/credentials.env", "/config/credentials.env.*", "/config/credentials.env~", "!/config/credentials.env.example")
@@ -436,7 +438,7 @@ def format_codex_scheduler(timer, service):
     elif timer.get("ActiveState") == "active":
         scheduling = "已开启"
         if timer.get("SubState") == "elapsed":
-            scheduling = "已开启（无待触发时刻）"
+            scheduling = "异常（无待触发时刻）"
         if timer.get("UnitFileState") in ("disabled", "enabled-runtime"):
             scheduling += "（未设永久开机自启）"
     elif timer.get("ActiveState") == "inactive":
@@ -473,12 +475,36 @@ def query_codex_scheduler():
     )
 
 
-def report(now, region, instance_id, metric_data, traffic, errors, codex_status):
+def codex_status_svg(status):
+    """A fixed-title, text-only SVG data card: actual color and bold text."""
+    scheduling, _, execution = status.partition(" | 当前报告任务：")
+    execution = execution or "状态未知"
+    primary, sep, detail = scheduling.partition("（")
+    detail = (sep + detail) if sep else ""
+    color = "#15803d" if primary == "已开启" else "#b91c1c"
+    height = 120 if detail else 96
+    # Coil's SVG decoder uses the supplied original size. Use a 3x canvas
+    # for legibility on high-density Android screens; no chart/webview needed.
+    detail_line = (
+        f'<text x="180" y="72" text-anchor="middle" font-size="15" fill="#475569">{escape(detail)}</text>'
+        if detail else ""
+    )
+    execution_y = 101 if detail else 77
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="{height * 3}" viewBox="0 0 360 {height}">'
+        f'<rect width="360" height="{height}" rx="8" fill="#ffffff"/>'
+        f'<text x="180" y="43" text-anchor="middle" font-family="sans-serif" font-size="30" font-weight="bold" fill="{color}">{escape(primary)}</text>'
+        + detail_line
+        + f'<text x="180" y="{execution_y}" text-anchor="middle" font-family="sans-serif" font-size="17" fill="#475569">报告任务：{escape(execution)}</text>'
+        + '</svg>'
+    )
+
+
+def report(now, region, instance_id, metric_data, traffic, errors):
     lines = [
         f"获取时间：{local_time(now)} (UTC+8)",
         f"地域：{region}",
         f"实例：{instance_id}",
-        f"Codex 调度：{codex_status}",
         "",
         "### 当前使用率",
     ]
@@ -555,9 +581,18 @@ def self_test():
     assert format_codex_scheduler({"LoadState": "loaded", "ActiveState": "inactive"}, {"LoadState": "loaded", "ActiveState": "failed"}) == "已关闭 | 当前报告任务：执行失败"
     assert format_codex_scheduler({"LoadState": "not-found"}, {"LoadState": "not-found"}) == "未安装 | 当前报告任务：未安装"
     assert format_codex_scheduler(None, None) == "状态未知 | 当前报告任务：状态未知"
-    detail = report(now, "ap-seoul", "lhins-test", {}, None, [],
-                    format_codex_scheduler(timer, {"LoadState": "loaded", "ActiveState": "inactive"}))
-    assert "Codex 调度：已开启 | 当前报告任务：空闲" in detail
+    green = codex_status_svg("已开启 | 当前报告任务：空闲")
+    assert 'font-weight="bold" fill="#15803d">已开启' in green
+    for bad in ("已关闭", "未安装", "异常", "状态未知", "状态切换中"):
+        red = codex_status_svg(f"{bad} | 当前报告任务：空闲")
+        assert f'font-weight="bold" fill="#b91c1c">{bad}' in red
+    assert 'fill="#b91c1c">异常' in codex_status_svg("异常（无待触发时刻） | 当前报告任务：空闲")
+    detail = report(now, "ap-seoul", "lhins-test", {}, None, [])
+    assert "Codex 调度" not in detail
+    from xml.etree import ElementTree as ET
+    ET.fromstring(green)
+    ET.fromstring(red)
+    ET.fromstring(codex_status_svg("已开启（未设永久开机自启） | 当前报告任务：执行中"))
     log("OK", "TC3 签名、饼图格式、采样新鲜度、流量包解析、Codex 调度状态离线测试通过")
 
 
@@ -619,7 +654,8 @@ def main():
     if args.dry_run:
         codex_status = query_codex_scheduler()
         log("INFO", f"Codex 调度：{codex_status}")
-        print("\n" + report(now, region, instance_id, metric_data, traffic, errors, codex_status))
+        print("\n" + report(now, region, instance_id, metric_data, traffic, errors))
+        print(f"[DRY-RUN] {CODEX_STATUS_TITLE} (svg): {codex_status}")
         for title, content in charts:
             print(f"[DRY-RUN] {title}: {content}")
         return int(bool(errors))
@@ -634,15 +670,23 @@ def main():
             errors.append(msg)
             log("ERROR", msg)
 
-    codex_status = query_codex_scheduler()
-    log("INFO", f"Codex 调度：{codex_status}")
     try:
         push(push_key, "腾讯云资源详情", "markdata",
-             report(now, region, instance_id, metric_data, traffic, errors, codex_status))
+             report(now, region, instance_id, metric_data, traffic, errors))
         log("OK", "已发送：腾讯云资源详情")
     except MonitorError as exc:
         errors.append(str(exc))
         log("ERROR", f"资源详情推送失败：{exc}")
+
+    # Dedicated status card, independent of Tencent Cloud resource details.
+    codex_status = query_codex_scheduler()
+    log("INFO", f"Codex 调度：{codex_status}")
+    try:
+        push(push_key, CODEX_STATUS_TITLE, "svg", codex_status_svg(codex_status))
+        log("OK", f"已发送：{CODEX_STATUS_TITLE}")
+    except MonitorError as exc:
+        errors.append(f"Codex 调度状态推送失败：{exc}")
+        log("ERROR", f"Codex 调度状态推送失败：{exc}")
 
     log("WARN" if errors else "OK", "本次运行结束（存在异常）" if errors else "本次运行完成")
     return int(bool(errors))
