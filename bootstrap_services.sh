@@ -9,12 +9,17 @@
 #
 # No root privileges, no new system services, no application ports,
 # no account login, and no credentials or packages stored in this repository.
+# Install mode configures ~/.bashrc for future interactive Bash sessions.
 #
 set -Eeuo pipefail
 
 # ========================== APPLICATION MANIFEST ==========================
 readonly CODEX_INSTALL_URL='https://chatgpt.com/codex/install.sh'
 readonly CODEX_BIN_DIR="$HOME/.local/bin"
+readonly BASHRC="$HOME/.bashrc"
+# Keep PATH idempotent when ~/.bashrc is sourced repeatedly.
+readonly LEGACY_PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
+readonly BASH_PATH_LINE='case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac'
 readonly APP_DATA_DIR="$HOME/.local/share/self_server_dep"
 readonly WEB_VENV="$APP_DATA_DIR/venv/web"
 readonly -a WEB_PACKAGES=(
@@ -48,7 +53,7 @@ usage() {
     cat <<HELP
 Usage: bash ${SCRIPT_NAME} [--web] [--list | --plan | --check]
 
-  (no option)  Install missing Codex CLI.
+  (no option)  Install missing Codex CLI and configure Bash PATH.
   --web        Also install Flask and Waitress in a user-local virtualenv.
   --list       Print the selected dependency manifest.
   --plan       Show installed/missing components; do not install.
@@ -58,7 +63,9 @@ Usage: bash ${SCRIPT_NAME} [--web] [--list | --plan | --check]
 The default profile supports ServerChan3 or another hosted HTTP message
 provider using Python urllib.request, sqlite3, subprocess and systemd.
 The web profile is optional; it does not start or expose an HTTP service.
+Only install mode updates ~/.bashrc; list, plan and check are read-only.
 
+After installation, run: source ~/.bashrc
 Authentication is separate: codex login --device-auth
 HELP
 }
@@ -166,6 +173,25 @@ install_codex() {
     fi
 }
 
+configure_bash_path() {
+    # Respect an existing exact configuration (including the earlier recipe).
+    # Never source user configuration inside this installer.
+    if [[ -e "$BASHRC" || -L "$BASHRC" ]]; then
+        if [[ ! -f "$BASHRC" || ! -r "$BASHRC" ]]; then
+            log ERROR "Cannot read Bash configuration: $BASHRC"
+            exit 1
+        fi
+        if grep -Fxq -- "$BASH_PATH_LINE" "$BASHRC" || \
+           grep -Fxq -- "$LEGACY_PATH_LINE" "$BASHRC"; then
+            log INFO "Bash PATH is already configured: $BASHRC"
+            return 0
+        fi
+    fi
+
+    printf '\n# User-local tools (self_server_dep)\n%s\n' "$BASH_PATH_LINE" >> "$BASHRC"
+    log INFO "Configured user-local tools on PATH in $BASHRC"
+}
+
 inspect_web() {
     MISSING_WEB=()
     local pkg version
@@ -241,8 +267,13 @@ main() {
     if [[ -z "$CODEX_PATH" ]]; then install_codex; fi
     if (( WITH_WEB && !WEB_READY )); then install_web; fi
 
+    # Reconcile PATH even when every component is already installed.
+    # This is deliberately after all read-only action branches.
+    configure_bash_path
+
     log INFO "Selected application dependencies are ready."
     printf '\nCodex binary: %s\n' "$CODEX_PATH"
+    printf 'Refresh the CURRENT terminal before using codex:\n  source ~/.bashrc\n'
     printf 'Manual account setup (if not logged in):\n  %q login --device-auth\n' "$CODEX_PATH"
     if (( WITH_WEB )); then
         printf 'Web Python: %s/bin/python\n' "$WEB_VENV"
